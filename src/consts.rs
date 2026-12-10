@@ -28,6 +28,13 @@ pub const SND_REFINE_CD_R_STEPS: (f32, f32) = (f32::to_radians(0.5), f32::to_rad
 /// If two samples are closer than this ratio of the item's min dimension, they are considered duplicates
 pub const UNIQUE_SAMPLE_THRESHOLD: f32 = 0.05;
 
+/// Gap between an edge-line item and its strip edge, relative to the strip height (touching
+/// the container counts as a collision).
+pub const EDGE_LINE_EPSILON_RATIO: f32 = 2e-6;
+
+/// Minimum gap between an edge-line item and its strip edge.
+pub const EDGE_LINE_EPSILON_MIN: f32 = 1e-4;
+
 pub const DEFAULT_EXPLORE_TIME_RATIO: f32 = 0.8;
 pub const DEFAULT_COMPRESS_TIME_RATIO: f32 = 0.2;
 

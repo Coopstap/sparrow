@@ -1,4 +1,5 @@
 use crate::config::*;
+use crate::constraints::Constraints;
 use crate::consts::LBF_SAMPLE_CONFIG;
 use crate::optimizer::compress::compression_phase;
 use crate::optimizer::explore::exploration_phase;
@@ -9,6 +10,7 @@ use crate::util::terminator::Terminator;
 use jagua_rs::probs::spp::entities::{SPInstance, SPSolution};
 use log::info;
 use rand::{Rng, SeedableRng};
+use std::sync::Arc;
 use std::time::Duration;
 use rand::rngs::Xoshiro256PlusPlus;
 
@@ -21,6 +23,23 @@ pub mod compress;
 ///Algorithm 11 from https://doi.org/10.48550/arXiv.2509.13329
 pub fn optimize(
     instance: SPInstance,
+    rng: Xoshiro256PlusPlus,
+    sol_listener: &mut impl SolutionListener,
+    terminator: &mut impl Terminator,
+    expl_config: &ExplorationConfig,
+    cmpr_config: &CompressionConfig,
+    initial_solution: Option<&SPSolution>
+) -> SPSolution {
+    let constraints = Arc::new(Constraints::none(&instance));
+    optimize_constrained(instance, constraints, rng, sol_listener, terminator, expl_config, cmpr_config, initial_solution)
+}
+
+/// [`optimize`] with placement constraints (fixed and edge-line items, see [`crate::constraints`]).
+/// A warm start (`initial_solution`) is only supported without constraints.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_constrained(
+    instance: SPInstance,
+    constraints: Arc<Constraints>,
     mut rng: Xoshiro256PlusPlus,
     sol_listener: &mut impl SolutionListener,
     terminator: &mut impl Terminator,
@@ -28,12 +47,13 @@ pub fn optimize(
     cmpr_config: &CompressionConfig,
     initial_solution: Option<&SPSolution>
 ) -> SPSolution {
+    assert!(initial_solution.is_none() || constraints.is_none(), "a warm start is not supported with placement constraints");
     let mut next_rng = || Xoshiro256PlusPlus::seed_from_u64(rng.next_u64());
     
     // First build an initial solution if none is provided
     let start_prob = match initial_solution {
         None => {
-            let builder = LBFBuilder::new(instance.clone(), next_rng(), LBF_SAMPLE_CONFIG).construct();
+            let builder = LBFBuilder::new_constrained(instance.clone(), constraints.clone(), next_rng(), LBF_SAMPLE_CONFIG).construct();
             builder.prob
         }
         Some(init_sol) => {
@@ -46,7 +66,7 @@ pub fn optimize(
 
     // Begin by executing the exploration phase
     terminator.new_timeout(expl_config.time_limit);
-    let mut expl_separator = Separator::new(instance.clone(), start_prob, next_rng(), expl_config.separator_config);
+    let mut expl_separator = Separator::new_constrained(instance.clone(), start_prob, constraints.clone(), next_rng(), expl_config.separator_config);
     let solutions = exploration_phase(
         &instance,
         &mut expl_separator,
@@ -58,7 +78,7 @@ pub fn optimize(
 
     // Start the compression phase from the final solution from the exploration phase
     terminator.new_timeout(cmpr_config.time_limit);
-    let mut cmpr_separator = Separator::new(expl_separator.instance, expl_separator.prob, next_rng(), cmpr_config.separator_config);
+    let mut cmpr_separator = Separator::new_constrained(expl_separator.instance, expl_separator.prob, constraints, next_rng(), cmpr_config.separator_config);
     let cmpr_sol = compression_phase(
         &instance,
         &mut cmpr_separator,

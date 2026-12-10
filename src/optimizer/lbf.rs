@@ -1,3 +1,4 @@
+use crate::constraints::Constraints;
 use crate::eval::lbf_evaluator::LBFEvaluator;
 use crate::eval::sample_eval::SampleEval;
 use crate::sample::search::{search_placement, SampleConfig};
@@ -10,6 +11,7 @@ use log::debug;
 use ordered_float::OrderedFloat;
 use std::cmp::Reverse;
 use std::iter;
+use std::sync::Arc;
 use rand::rngs::Xoshiro256PlusPlus;
 
 pub struct LBFBuilder {
@@ -17,11 +19,23 @@ pub struct LBFBuilder {
     pub prob: SPProblem,
     pub rng: Xoshiro256PlusPlus,
     pub sample_config: SampleConfig,
+    pub constraints: Arc<Constraints>,
 }
 
 impl LBFBuilder {
+    /// A builder for an instance without placement constraints.
     pub fn new(
         instance: SPInstance,
+        rng: Xoshiro256PlusPlus,
+        sample_config: SampleConfig,
+    ) -> Self {
+        let constraints = Arc::new(Constraints::none(&instance));
+        Self::new_constrained(instance, constraints, rng, sample_config)
+    }
+
+    pub fn new_constrained(
+        instance: SPInstance,
+        constraints: Arc<Constraints>,
         rng: Xoshiro256PlusPlus,
         sample_config: SampleConfig,
     ) -> Self {
@@ -32,11 +46,22 @@ impl LBFBuilder {
             prob,
             rng,
             sample_config,
+            constraints,
         }
     }
 
     pub fn construct(mut self) -> Self {
         let start = Instant::now();
+
+        // Fixed items go first, exactly where they are fixed (this meets their demand of 1).
+        if self.constraints.min_width > 0.0 {
+            let width = f32::max(self.prob.strip_width(), self.constraints.min_width * 1.2);
+            self.prob.change_strip_width(width);
+        }
+        for (item_id, d_transf) in self.constraints.fixed_placements().collect_vec() {
+            self.prob.place_item(SPPlacement { item_id, d_transf });
+        }
+
         let n_items = self.instance.items.len();
         let sorted_item_indices = (0..n_items)
             .sorted_by_cached_key(|id| {
@@ -58,6 +83,10 @@ impl LBFBuilder {
         }
 
         self.prob.fit_strip();
+        let width = self.constraints.clamp_width(self.prob.strip_width());
+        if width != self.prob.strip_width() {
+            self.prob.change_strip_width(width);
+        }
         debug!("[CONSTR] placed all items in width: {:.3} (in {:?})",self.prob.strip_width(), start.elapsed());
         self
     }
@@ -71,7 +100,7 @@ impl LBFBuilder {
             None => {
                 debug!("[CONSTR] failed to place item with id {}, expanding strip width",item_id);
                 self.prob.change_strip_width(self.prob.strip_width() * 1.2);
-                assert!(assertions::strip_width_is_in_check(&self.prob), "strip-width is running away (>{:.3}), item {item_id} does not seem to fit into the strip", self.prob.strip_width());          
+                assert!(assertions::strip_width_is_in_check(&self.prob, self.constraints.min_width), "strip-width is running away (>{:.3}), item {item_id} does not seem to fit into the strip", self.prob.strip_width());          
                 self.place_item(item_id);
             }
         }
@@ -82,7 +111,7 @@ impl LBFBuilder {
         let item = self.instance.item(item_id);
         let evaluator = LBFEvaluator::new(layout, item);
 
-        let (best_sample, _) = search_placement(layout, item, None, evaluator, self.sample_config, &mut self.rng);
+        let (best_sample, _) = search_placement(layout, item, self.constraints.get(item_id), None, evaluator, self.sample_config, &mut self.rng);
 
         match best_sample {
             Some((d_transf, SampleEval::Clear { .. })) => {

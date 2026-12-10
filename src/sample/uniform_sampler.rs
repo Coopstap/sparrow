@@ -1,3 +1,4 @@
+use crate::constraints::{rotation_gap, EdgeLine, PlacementConstraint};
 use itertools::Itertools;
 use jagua_rs::entities::Item;
 use jagua_rs::geometry::geo_enums::RotationRange;
@@ -23,11 +24,22 @@ pub struct UniformBBoxSampler {
 struct RotEntry {
     pub r: f32,
     pub x_range: Range<f32>,
-    pub y_range: Range<f32>,
+    pub y: YSample,
+}
+
+#[derive(Clone, Debug)]
+enum YSample {
+    /// y is sampled uniformly from this range
+    Range(Range<f32>),
+    /// y is fixed (edge-line items)
+    Fixed(f32),
 }
 
 impl UniformBBoxSampler {
-    pub fn new(sample_bbox: Rect, item: &Item, container_bbox: Rect) -> Option<Self> {
+    pub fn new(sample_bbox: Rect, item: &Item, container_bbox: Rect, constraint: &PlacementConstraint) -> Option<Self> {
+        if let PlacementConstraint::EdgeLine { lines } = constraint {
+            return Self::new_edge_line(sample_bbox, item, container_bbox, lines);
+        }
         let rotations = match &item.allowed_rotation {
             RotationRange::None => &vec![0.0],
             RotationRange::Discrete(r) => r,
@@ -63,8 +75,29 @@ impl UniformBBoxSampler {
                 if x_range.is_empty() || y_range.is_empty() {
                     None
                 } else {
-                    Some(RotEntry { r, x_range, y_range })
+                    Some(RotEntry { r, x_range, y: YSample::Range(y_range) })
                 }
+            }).collect_vec();
+
+        match rot_entries.is_empty() {
+            true => None,
+            false => Some(Self { rot_entries }),
+        }
+    }
+
+    /// One entry per line: x is sampled, y is the line's (if it lies within the sample bbox).
+    fn new_edge_line(sample_bbox: Rect, item: &Item, container_bbox: Rect, lines: &[EdgeLine]) -> Option<Self> {
+        let mut shape_buffer = item.shape_cd.as_ref().clone();
+        let sample_x_range = sample_bbox.x_min..sample_bbox.x_max;
+        let rot_entries = lines.iter()
+            .filter_map(|line| {
+                let r_shape_bbox = shape_buffer.transform_from(item.shape_cd.as_ref(), &Transformation::from_rotation(line.rotation)).bbox;
+                let cont_x_range = (container_bbox.x_min - r_shape_bbox.x_min)..(container_bbox.x_max - r_shape_bbox.x_max);
+                let x_range = intersect_range(&cont_x_range, &sample_x_range);
+                let y = line.y(container_bbox);
+                let fits = r_shape_bbox.height() < container_bbox.height();
+                let in_sample = sample_bbox.y_min <= y && y <= sample_bbox.y_max;
+                (!x_range.is_empty() && fits && in_sample).then_some(RotEntry { r: line.rotation, x_range, y: YSample::Fixed(y) })
             }).collect_vec();
 
         match rot_entries.is_empty() {
@@ -80,7 +113,10 @@ impl UniformBBoxSampler {
         // sample a random x and y value within the valid range
         let r = r_entry.r;
         let x_sample = rng.random_range(r_entry.x_range.clone());
-        let y_sample = rng.random_range(r_entry.y_range.clone());
+        let y_sample = match &r_entry.y {
+            YSample::Range(range) => rng.random_range(range.clone()),
+            YSample::Fixed(y) => *y,
+        };
 
         DTransformation::new(r, (x_sample, y_sample))
     }
@@ -92,8 +128,15 @@ fn intersect_range(a: &Range<f32>, b: &Range<f32>) -> Range<f32> {
     min..max
 }
 
-/// Converts a sample transformation to the closest feasible transformation. (for now just mapping rotation to the closest allowed one)
-pub fn convert_sample_to_closest_feasible(dt: DTransformation, item: &Item) -> DTransformation {
+/// Converts a sample transformation to the closest feasible transformation: the rotation is mapped
+/// to the closest allowed one, and edge-line items are moved onto the line of that rotation.
+pub fn convert_sample_to_closest_feasible(dt: DTransformation, item: &Item, constraint: &PlacementConstraint, container_bbox: Rect) -> DTransformation {
+    if let PlacementConstraint::EdgeLine { lines } = constraint {
+        let line = lines.iter()
+            .min_by_key(|l| OrderedFloat(rotation_gap(dt.rotation(), l.rotation)))
+            .expect("edge-line items have at least one line");
+        return DTransformation::new(line.rotation, (dt.translation().0, line.y(container_bbox)));
+    }
     let feasible_rotation = match &item.allowed_rotation {
         RotationRange::None => 0.0,
         RotationRange::Discrete(v) => {

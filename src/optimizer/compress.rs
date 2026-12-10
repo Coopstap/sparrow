@@ -37,6 +37,10 @@ pub fn compression_phase(
 
     // As long as the shrink step size is above the minimum, keep attempting to compress
     while !term.kill() && let step = shrink_step_size(n_failed_attempts) && step >= config.shrink_range.1 {
+        if sep.constraints.clamp_width(best_sol.strip_width() * (1.0 - step)) >= best_sol.strip_width() {
+            info!("[CMPR] reached the minimum width of the fixed items ({:.3}), terminating", best_sol.strip_width());
+            break;
+        }
         match attempt_to_compress(sep, &best_sol, step, term, sol_listener) {
             Some(compacted_sol) => {
                 info!("[CMPR] success at {:.3}% ({:.3} | {:.3}%)", step * 100.0, compacted_sol.strip_width(), compacted_sol.density(instance) * 100.0);
@@ -60,7 +64,7 @@ fn attempt_to_compress(sep: &mut Separator, init_sol: &SPSolution, r_shrink: f32
     sep.rollback(init_sol, None);
 
     // Shrink the container by the provided amount at a random position
-    let new_width = init_sol.strip_width() * (1.0 - r_shrink);
+    let new_width = sep.constraints.clamp_width(init_sol.strip_width() * (1.0 - r_shrink));
     let split_pos = sep.rng.random_range(0.0..sep.prob.strip_width());
     sep.change_strip_width(new_width, Some(split_pos));
 

@@ -18,6 +18,8 @@ pub struct CDConfig {
     pub r_step_limit: f32,
     /// Defines whether the wiggle axis (rotation) is enabled
     pub wiggle: bool,
+    /// Only move horizontally (edge-line items keep their y)
+    pub x_only: bool,
 }
 
 /// Refines an initial 'sample' (transformation and evaluation) into a local minimum using a coordinate descent inspired algorithm.
@@ -34,12 +36,13 @@ pub fn refine_coord_desc(
     let mut cd = CoordinateDescent {
         pos: init_pos,
         eval: init_eval,
-        axis: CDAxis::random(rng, cd_config.wiggle),
+        axis: CDAxis::pick(rng, cd_config.wiggle, cd_config.x_only),
         t_steps: (cd_config.t_step_init, cd_config.t_step_init),
         t_step_limit: cd_config.t_step_limit,
         r_step: cd_config.r_step_init,
         r_step_limit: cd_config.r_step_limit,
         wiggle: cd_config.wiggle,
+        x_only: cd_config.x_only,
     };
 
     // From the CD state, ask for candidate positions to evaluate. If none provided, stop.
@@ -79,6 +82,8 @@ struct CoordinateDescent {
     pub r_step_limit: f32,
     /// Defines whether the wiggle axis is enabled
     pub wiggle: bool,
+    /// Only the horizontal axis is used
+    pub x_only: bool,
 }
 
 impl CoordinateDescent {
@@ -88,7 +93,7 @@ impl CoordinateDescent {
         let (sx, sy) = self.t_steps;
         let sr = self.r_step;
 
-        if sx < self.t_step_limit && sy < self.t_step_limit && (sr < self.r_step_limit || !self.wiggle) {
+        if sx < self.t_step_limit && (sy < self.t_step_limit || self.x_only) && (sr < self.r_step_limit || !self.wiggle) {
             // Stop generating candidates if both steps have reached the limit
             None
         } else {
@@ -142,7 +147,7 @@ impl CoordinateDescent {
 
         // Every time a state is not improved, the axis gets changed to a new random one.
         if !better {
-            self.axis = CDAxis::random(rng, self.wiggle);
+            self.axis = CDAxis::pick(rng, self.wiggle, self.x_only);
         }
     }
 }
@@ -162,6 +167,14 @@ enum CDAxis {
 }
 
 impl CDAxis {
+    /// The next axis: always horizontal for x-only descents (without using the rng).
+    fn pick(rng: &mut impl Rng, rotate: bool, x_only: bool) -> Self {
+        match x_only {
+            true => CDAxis::Horizontal,
+            false => Self::random(rng, rotate),
+        }
+    }
+
     fn random(rng: &mut impl Rng, rotate: bool) -> Self {
         let range = if rotate {
             0..6 // Include wiggle as a possible axis

@@ -7,21 +7,27 @@ use jagua_rs::collision_detection::hazards::HazardEntity;
 use jagua_rs::entities::{Layout, PItemKey};
 use ordered_float::Float;
 use slotmap::SecondaryMap;
+use std::sync::Arc;
 
 /// Tracker of both collisions between pair of items and collisions with the container.
 /// It also stores the weights for every pair of hazards and is used as a cache for collisions.
+///
+/// Fixed items (see [`crate::constraints`]) are trusted: they record no container loss and no
+/// loss against other fixed items, because the optimizer could never resolve either.
 #[derive(Debug, Clone)]
 pub struct CollisionTracker {
     pub size: usize,
     pub pk_idx_map: SecondaryMap<PItemKey, usize>,
     pub pair_collisions: PairMatrix,
     pub container_collisions: Vec<CTEntry>,
+    /// Fixed-item flags, indexed by item id.
+    pub fixed_items: Arc<[bool]>,
 }
 
 pub type CTSnapshot = CollisionTracker;
 
 impl CollisionTracker {
-    pub fn new(l: &Layout) -> Self {
+    pub fn new(l: &Layout, fixed_items: Arc<[bool]>) -> Self {
         let size = l.placed_items.len();
 
         // Create the tracker
@@ -32,6 +38,7 @@ impl CollisionTracker {
                 .collect(),
             pair_collisions: PairMatrix::new(size),
             container_collisions: vec![CTEntry { weight: 1.0, loss: 0.0 }; size],
+            fixed_items,
         };
 
         // Recompute the loss for all items
@@ -61,10 +68,15 @@ impl CollisionTracker {
         // Remove the item itself from the detector
         collector.remove_by_entity(&HazardEntity::from((pk, pi)));
 
+        let fixed = self.fixed_items[pi.item_id];
+
         // For each colliding hazard, quantify the collision and store it in the tracker
         for (_, haz) in collector.iter() {
             match haz {
                 HazardEntity::PlacedItem { pk: other_pk, .. } => {
+                    if fixed && self.is_fixed(l, *other_pk) {
+                        continue; // two fixed items never move: their overlap is not a loss
+                    }
                     let shape_other = &l.placed_items[*other_pk].shape;
                     let idx_other = self.pk_idx_map[*other_pk];
 
@@ -72,6 +84,7 @@ impl CollisionTracker {
                     assert!(loss > 0.0, "loss for a collision should be > 0.0");
                     self.pair_collisions[(idx, idx_other)].loss = loss;
                 }
+                HazardEntity::Exterior if fixed => {} // fixed items are trusted to be in place
                 HazardEntity::Exterior => {
                     let loss = quantify_collision_poly_container(shape, l.container.outer_cd.bbox);
                     assert!(loss > 0.0, "loss for a collision should be > 0.0");
@@ -80,6 +93,11 @@ impl CollisionTracker {
                 _ => unimplemented!("unsupported hazard entity"),
             }
         }
+    }
+
+    /// Whether the placed item is a fixed item.
+    pub fn is_fixed(&self, l: &Layout, pk: PItemKey) -> bool {
+        self.fixed_items[l.placed_items[pk].item_id]
     }
 
     pub fn restore_but_keep_weights(&mut self, cts: &CTSnapshot, layout: &Layout) {

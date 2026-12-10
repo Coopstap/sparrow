@@ -22,8 +22,14 @@ pub fn tracker_matches_layout(ct: &CollisionTracker, l: &Layout) -> bool {
         l.cde().collect_poly_collisions(&pi1.shape, &mut collector);
         collector.remove_by_entity(&HazardEntity::from((pk1, pi1)));
         assert_eq!(ct.get_pair_loss(pk1, pk1), 0.0);
+        let fixed1 = ct.is_fixed(l, pk1);
         for (pk2, pi2) in l.placed_items.iter().filter(|(k, _)| *k != pk1) {
             let stored_loss = ct.get_pair_loss(pk1, pk2);
+            if fixed1 && ct.is_fixed(l, pk2) {
+                // fixed items carry no loss against each other
+                assert_eq!(stored_loss, 0.0);
+                continue;
+            }
             match collector.iter().any(|(_, he)| he == &HazardEntity::from((pk2, pi2))) {
                 true => {
                     let calc_loss = quantify_collision_poly_poly(&pi1.shape, &pi2.shape);
@@ -123,7 +129,10 @@ pub fn tracker_matches_layout(ct: &CollisionTracker, l: &Layout) -> bool {
                 }
             }
         }
-        if collector.contains_entity(&HazardEntity::Exterior) {
+        if fixed1 {
+            // fixed items carry no container loss
+            assert_eq!(ct.get_container_loss(pk1), 0.0);
+        } else if collector.contains_entity(&HazardEntity::Exterior) {
             let stored_loss = ct.get_container_loss(pk1);
             let calc_loss = quantify_collision_poly_container(&pi1.shape, l.container.outer_cd.bbox);
             assert_approx_eq!(f32, stored_loss, calc_loss, ulps = 5);
@@ -157,10 +166,10 @@ pub fn custom_pipeline_matches_jaguars(shape: &SPolygon, det: &SpecializedHazard
     true
 }
 
-pub fn strip_width_is_in_check(prob: &SPProblem) -> bool {
+pub fn strip_width_is_in_check(prob: &SPProblem, min_width: f32) -> bool {
     let diameters_of_all_items = prob.instance.items.iter().map(
         |(i,q)| i.shape_cd.diameter * *q as f32
     ).sum::<f32>();
     
-    prob.strip_width() < 2.0 * (diameters_of_all_items)
+    prob.strip_width() < 2.0 * (diameters_of_all_items) + 1.2 * min_width
 }

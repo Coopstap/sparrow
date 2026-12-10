@@ -1,3 +1,4 @@
+use crate::constraints::Constraints;
 use crate::optimizer::worker::{SepStats, SeparatorWorker};
 use crate::optimizer::Terminator;
 use crate::quantify::tracker::{CTSnapshot, CollisionTracker};
@@ -17,6 +18,7 @@ use rand::rngs::Xoshiro256PlusPlus;
 use rayon::iter::IntoParallelRefMutIterator;
 use rayon::iter::ParallelIterator;
 use rayon::ThreadPool;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SeparatorConfig {
@@ -35,11 +37,18 @@ pub struct Separator {
     pub workers: Vec<SeparatorWorker>,
     pub config: SeparatorConfig,
     pub thread_pool: Option<ThreadPool>,
+    pub constraints: Arc<Constraints>,
 }
 
 impl Separator {
-    pub fn new(instance: SPInstance, prob: SPProblem, mut rng: Xoshiro256PlusPlus, config: SeparatorConfig) -> Self {
-        let ct = CollisionTracker::new(&prob.layout);
+    /// A separator for an instance without placement constraints.
+    pub fn new(instance: SPInstance, prob: SPProblem, rng: Xoshiro256PlusPlus, config: SeparatorConfig) -> Self {
+        let constraints = Arc::new(Constraints::none(&instance));
+        Self::new_constrained(instance, prob, constraints, rng, config)
+    }
+
+    pub fn new_constrained(instance: SPInstance, prob: SPProblem, constraints: Arc<Constraints>, mut rng: Xoshiro256PlusPlus, config: SeparatorConfig) -> Self {
+        let ct = CollisionTracker::new(&prob.layout, constraints.fixed_flags());
         let workers = (0..config.n_workers).map(|_|
             SeparatorWorker {
                 instance: instance.clone(),
@@ -47,6 +56,7 @@ impl Separator {
                 ct: ct.clone(),
                 rng: Xoshiro256PlusPlus::seed_from_u64(rng.random()),
                 sample_config: config.sample_config,
+                constraints: constraints.clone(),
             }).collect();
 
         let pool = if cfg!(target_arch = "wasm32") {
@@ -65,6 +75,7 @@ impl Separator {
             workers,
             config,
             thread_pool: pool,
+            constraints,
         }
     }
 
@@ -188,7 +199,7 @@ impl Separator {
             }
             None => {
                 //otherwise, rebuild it
-                self.ct = CollisionTracker::new(&self.prob.layout);
+                self.ct = CollisionTracker::new(&self.prob.layout, self.constraints.fixed_flags());
             }
         }
     }
@@ -197,6 +208,7 @@ impl Separator {
         debug_assert!(tracker_matches_layout(&self.ct, &self.prob.layout));
 
         let item_id = self.prob.layout.placed_items[pk].item_id;
+        debug_assert!(self.constraints.is_movable(item_id), "fixed item {item_id} must never move");
 
         let old_loss = self.ct.get_loss(pk);
         let old_weighted_loss = self.ct.get_weighted_loss(pk);
@@ -221,13 +233,14 @@ impl Separator {
     }
 
     pub fn change_strip_width(&mut self, new_width: f32, split_position: Option<f32>) {
+        debug_assert!(new_width >= self.constraints.min_width, "strip narrower than its fixed items");
         //if no split position is provided, use the center of the strip
         let split_position = split_position.unwrap_or(self.prob.strip_width() / 2.0);
         let delta = new_width - self.prob.strip_width();
 
         //shift all items right of the split position
         let items_to_shift = self.prob.layout.placed_items.iter()
-            .filter(|(_, pi)| pi.shape.centroid().0 > split_position)
+            .filter(|(_, pi)| pi.shape.centroid().0 > split_position && self.constraints.is_movable(pi.item_id))
             .map(|(k, pi)| (k, pi.d_transf))
             .collect_vec();
 
@@ -240,7 +253,7 @@ impl Separator {
         self.prob.change_strip_width(new_width);
 
         //rebuild the collision tracker
-        self.ct = CollisionTracker::new(&self.prob.layout);
+        self.ct = CollisionTracker::new(&self.prob.layout, self.constraints.fixed_flags());
 
         //rebuild the workers
         self.workers.iter_mut().for_each(|opt| {
@@ -250,6 +263,7 @@ impl Separator {
                 ct: self.ct.clone(),
                 rng: Xoshiro256PlusPlus::seed_from_u64(self.rng.random()),
                 sample_config: self.config.sample_config,
+                constraints: self.constraints.clone(),
             };
         });
         debug!("[SEP] changed strip width to {:.3}", new_width);

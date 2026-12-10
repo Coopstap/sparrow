@@ -1,3 +1,4 @@
+use crate::constraints::PlacementConstraint;
 use crate::consts::{PRE_REFINE_CD_R_STEPS, PRE_REFINE_CD_TL_RATIOS, SND_REFINE_CD_R_STEPS, SND_REFINE_CD_TL_RATIOS, UNIQUE_SAMPLE_THRESHOLD};
 use crate::eval::sample_eval::{SampleEval, SampleEvaluator};
 use crate::sample::best_samples::BestSamples;
@@ -17,7 +18,7 @@ pub struct SampleConfig {
 }
 
 /// Algorithm 6 and Figure 7 from https://doi.org/10.48550/arXiv.2509.13329
-pub fn search_placement(l: &Layout, item: &Item, ref_pk: Option<PItemKey>, mut evaluator: impl SampleEvaluator, sample_config: SampleConfig, rng: &mut impl Rng) -> (Option<(DTransformation, SampleEval)>, usize) {
+pub fn search_placement(l: &Layout, item: &Item, constraint: &PlacementConstraint, ref_pk: Option<PItemKey>, mut evaluator: impl SampleEvaluator, sample_config: SampleConfig, rng: &mut impl Rng) -> (Option<(DTransformation, SampleEval)>, usize) {
     let item_min_dim = f32::min(item.shape_cd.bbox.width(), item.shape_cd.bbox.height());
 
     let mut best_samples = BestSamples::new(sample_config.n_coord_descents, item_min_dim * UNIQUE_SAMPLE_THRESHOLD);
@@ -34,11 +35,12 @@ pub fn search_placement(l: &Layout, item: &Item, ref_pk: Option<PItemKey>, mut e
 
             //Create a uniform sampler focussed around the current placement
             let pi_bbox = l.placed_items[ref_pk].shape.bbox;
-            UniformBBoxSampler::new(pi_bbox, item, l.container.outer_cd.bbox)
+            UniformBBoxSampler::new(pi_bbox, item, l.container.outer_cd.bbox, constraint)
         }
         None => None,
     };
-    let container_sampler = UniformBBoxSampler::new(l.container.outer_cd.bbox, item, l.container.outer_cd.bbox);
+    let container_sampler = UniformBBoxSampler::new(l.container.outer_cd.bbox, item, l.container.outer_cd.bbox, constraint);
+    let x_only = matches!(constraint, PlacementConstraint::EdgeLine { .. });
 
     //Perform the focussed sampling
     if let Some(focussed_sampler) = focussed_sampler {
@@ -62,21 +64,21 @@ pub fn search_placement(l: &Layout, item: &Item, ref_pk: Option<PItemKey>, mut e
 
     //1. Do a first refinement of all 'best samples' using coordinate descent
     for start in best_samples.samples.clone() {
-        let descended = refine_coord_desc(start, &mut evaluator, prerefine_cd_config(item), rng);
+        let descended = refine_coord_desc(start, &mut evaluator, prerefine_cd_config(item, x_only), rng);
         best_samples.report(descended.0, descended.1);
     }
 
 
     //2. Take the best one and do an even finer coordinate descent refinement
     let final_sample = best_samples.best().map(|s|
-        refine_coord_desc(s, &mut evaluator, final_refine_cd_config(item), rng)
+        refine_coord_desc(s, &mut evaluator, final_refine_cd_config(item, x_only), rng)
     );
 
     debug!("[S] {} samples evaluated, final: {:?}",evaluator.n_evals(),final_sample);
     (final_sample, evaluator.n_evals())
 }
 
-fn prerefine_cd_config(item: &Item) -> CDConfig {
+fn prerefine_cd_config(item: &Item, x_only: bool) -> CDConfig {
     let item_min_dim = f32::min(item.shape_cd.bbox.width(), item.shape_cd.bbox.height());
     let wiggle = item.allowed_rotation == RotationRange::Continuous;
     CDConfig {
@@ -85,10 +87,11 @@ fn prerefine_cd_config(item: &Item) -> CDConfig {
         r_step_init: PRE_REFINE_CD_R_STEPS.0,
         r_step_limit: PRE_REFINE_CD_R_STEPS.1,
         wiggle,
+        x_only,
     }
 }
 
-fn final_refine_cd_config(item: &Item) -> CDConfig {
+fn final_refine_cd_config(item: &Item, x_only: bool) -> CDConfig {
     let item_min_dim = f32::min(item.shape_cd.bbox.width(), item.shape_cd.bbox.height());
     let wiggle = item.allowed_rotation == RotationRange::Continuous;
     CDConfig {
@@ -96,6 +99,7 @@ fn final_refine_cd_config(item: &Item) -> CDConfig {
         t_step_limit: item_min_dim * SND_REFINE_CD_TL_RATIOS.1,
         r_step_init: SND_REFINE_CD_R_STEPS.0,
         r_step_limit: SND_REFINE_CD_R_STEPS.1,
-        wiggle
+        wiggle,
+        x_only,
     }
 }

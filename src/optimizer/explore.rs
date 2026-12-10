@@ -7,7 +7,7 @@ use crate::FMT;
 use float_cmp::approx_eq;
 use itertools::Itertools;
 use jagua_rs::collision_detection::hazards::HazardEntity;
-use jagua_rs::entities::{Instance, Layout, PItemKey};
+use jagua_rs::entities::{Instance, Layout, PItemKey, PlacedItem};
 use jagua_rs::geometry::geo_traits::CollidesWith;
 use jagua_rs::probs::spp::entities::{SPInstance, SPSolution};
 use log::{debug, info, warn};
@@ -43,7 +43,11 @@ pub fn exploration_phase(instance: &SPInstance, sep: &mut Separator, sol_listene
                 sol_listener.report(ReportType::ExplFeas, &local_best.0, instance);
             }
             // Shrink the strip width and clear the infeasible solution pool
-            let next_width = current_width * (1.0 - config.shrink_step);
+            let next_width = sep.constraints.clamp_width(current_width * (1.0 - config.shrink_step));
+            if next_width >= current_width {
+                info!("[EXPL] reached the minimum width of the fixed items ({:.3}), terminating", current_width);
+                break;
+            }
             info!("[EXPL] shrinking strip by {}%: {:.3} -> {:.3}", config.shrink_step * 100.0, current_width, next_width);
             sep.change_strip_width(next_width, None);
             current_width = next_width;
@@ -87,8 +91,11 @@ pub fn exploration_phase(instance: &SPInstance, sep: &mut Separator, sol_listene
 }
 
 fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
-    if sep.prob.layout.placed_items.len() < 2 {
-        warn!("[DSRP] cannot disrupt solution with less than 2 items");
+    // Fixed items never move, so they are never swapped.
+    let constraints = sep.constraints.clone();
+    let movable = |pi: &PlacedItem| constraints.is_movable(pi.item_id);
+    if sep.prob.layout.placed_items.values().filter(|pi| movable(pi)).count() < 2 {
+        warn!("[DSRP] cannot disrupt solution with less than 2 movable items");
         return;
     }
 
@@ -137,10 +144,13 @@ fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
     // Step 2: Select two 'large' items and 'swap' them.
 
     let large_items = sep.prob.layout.placed_items.iter()
-        .filter(|(_, pi)| pi.shape.surrogate().convex_hull_area >= ch_area_cutoff);
+        .filter(|(_, pi)| movable(pi) && pi.shape.surrogate().convex_hull_area >= ch_area_cutoff);
 
     //Choose a first item with a large enough convex hull
-    let (pk1, pi1) = large_items.clone().choose(&mut sep.rng).expect("[DSRP] failed to choose first item");
+    let Some((pk1, pi1)) = large_items.clone().choose(&mut sep.rng) else {
+        warn!("[DSRP] no movable large item to disrupt");
+        return;
+    };
 
     //Choose a second item with a large enough convex hull and different enough from the first.
     //If no such item is found, choose a random one.
@@ -153,7 +163,7 @@ fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
         .choose(&mut sep.rng)
         .or_else(|| {
             sep.prob.layout.placed_items.iter()
-                .filter(|(pk, _)| *pk != pk1) // Ensure the second item is not the same as the first
+                .filter(|(pk, pi)| *pk != pk1 && movable(pi)) // Ensure the second item is not the same as the first
                 .choose(&mut sep.rng)
         }) // As a fallback, choose any item
         .expect("[EXPL] failed to choose second item for disruption");
@@ -164,8 +174,9 @@ fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
     let dt2_old = pi2.d_transf;
 
     // Make sure the swaps do not violate feasibility (rotation).
-    let dt1_new = convert_sample_to_closest_feasible(dt2_old, sep.prob.instance.item(pi1.item_id));
-    let dt2_new = convert_sample_to_closest_feasible(dt1_old, sep.prob.instance.item(pi2.item_id));
+    let cont_bbox = sep.prob.layout.container.outer_cd.bbox;
+    let dt1_new = convert_sample_to_closest_feasible(dt2_old, sep.prob.instance.item(pi1.item_id), constraints.get(pi1.item_id), cont_bbox);
+    let dt2_new = convert_sample_to_closest_feasible(dt1_old, sep.prob.instance.item(pi2.item_id), constraints.get(pi2.item_id), cont_bbox);
 
     info!("[EXPL] disrupting by swapping two large items (id: {} <-> {})", pi1.item_id, pi2.item_id);
 
@@ -182,7 +193,10 @@ fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
         let converting_transformation = dt1_new.compose().inverse()
             .transform(&dt1_old.compose());
 
-        for c1_pk in practically_contained_items(&sep.prob.layout, pk1).into_iter().filter(|c1_pk| *c1_pk != pk2) {
+        let contained = practically_contained_items(&sep.prob.layout, pk1).into_iter()
+            .filter(|c1_pk| *c1_pk != pk2 && movable(&sep.prob.layout.placed_items[*c1_pk]))
+            .collect_vec();
+        for c1_pk in contained {
             let c1_pi = &sep.prob.layout.placed_items[c1_pk];
 
             let new_dt = c1_pi.d_transf
@@ -191,7 +205,7 @@ fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
                 .decompose();
 
             //Ensure the sure the new position is feasible
-            let new_feasible_dt = convert_sample_to_closest_feasible(new_dt, sep.prob.instance.item(c1_pi.item_id));
+            let new_feasible_dt = convert_sample_to_closest_feasible(new_dt, sep.prob.instance.item(c1_pi.item_id), constraints.get(c1_pi.item_id), cont_bbox);
             sep.move_item(c1_pk, new_feasible_dt);
         }
     }
@@ -201,7 +215,10 @@ fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
         let converting_transformation = dt2_new.compose().inverse()
             .transform(&dt2_old.compose());
 
-        for c2_pk in practically_contained_items(&sep.prob.layout, pk2).into_iter().filter(|c2_pk| *c2_pk != pk1) {
+        let contained = practically_contained_items(&sep.prob.layout, pk2).into_iter()
+            .filter(|c2_pk| *c2_pk != pk1 && movable(&sep.prob.layout.placed_items[*c2_pk]))
+            .collect_vec();
+        for c2_pk in contained {
             let c2_pi = &sep.prob.layout.placed_items[c2_pk];
             let new_dt = c2_pi.d_transf
                 .compose()
@@ -209,7 +226,7 @@ fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
                 .decompose();
 
             //make sure the new position is feasible
-            let new_feasible_dt = convert_sample_to_closest_feasible(new_dt, sep.prob.instance.item(c2_pi.item_id));
+            let new_feasible_dt = convert_sample_to_closest_feasible(new_dt, sep.prob.instance.item(c2_pi.item_id), constraints.get(c2_pi.item_id), cont_bbox);
             sep.move_item(c2_pk, new_feasible_dt);
         }
     }

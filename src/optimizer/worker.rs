@@ -1,3 +1,4 @@
+use crate::constraints::Constraints;
 use crate::eval::sep_evaluator::SeparationEvaluator;
 use crate::quantify::tracker::CollisionTracker;
 use crate::sample::search;
@@ -13,6 +14,7 @@ use rand::prelude::SliceRandom;
 use std::iter::Sum;
 use std::ops::AddAssign;
 use rand::rngs::Xoshiro256PlusPlus;
+use std::sync::Arc;
 use tap::Tap;
 
 pub struct SeparatorWorker {
@@ -21,6 +23,7 @@ pub struct SeparatorWorker {
     pub ct: CollisionTracker,
     pub rng: Xoshiro256PlusPlus,
     pub sample_config: SampleConfig,
+    pub constraints: Arc<Constraints>,
 }
 
 impl SeparatorWorker {
@@ -34,8 +37,9 @@ impl SeparatorWorker {
     /// Algorithm 5 from https://doi.org/10.48550/arXiv.2509.13329
     pub fn move_items(&mut self) -> SepStats {
         // Collect all colliding items in a random order
-        let candidates = self.prob.layout.placed_items.keys()
-            .filter(|pk| self.ct.get_loss(*pk) > 0.0)
+        let candidates = self.prob.layout.placed_items.iter()
+            .filter(|(pk, pi)| self.constraints.is_movable(pi.item_id) && self.ct.get_loss(*pk) > 0.0)
+            .map(|(pk, _)| pk)
             .collect_vec()
             .tap_mut(|v| v.shuffle(&mut self.rng));
 
@@ -54,7 +58,7 @@ impl SeparatorWorker {
 
                 // Perform the search for a better position for the item
                 let (best_sample, n_evals) =
-                    search::search_placement(&self.prob.layout, item, Some(pk), evaluator, self.sample_config, &mut self.rng);
+                    search::search_placement(&self.prob.layout, item, self.constraints.get(item_id), Some(pk), evaluator, self.sample_config, &mut self.rng);
 
                 let (new_dt, _eval) = best_sample.expect("search_placement should always return a sample");
 
@@ -71,6 +75,7 @@ impl SeparatorWorker {
         debug_assert!(tracker_matches_layout(&self.ct, &self.prob.layout));
 
         let item = self.instance.item(self.prob.layout.placed_items[pk].item_id);
+        debug_assert!(self.constraints.is_movable(item.id), "fixed item {} must never move", item.id);
 
         let (old_l, old_w_l) = (self.ct.get_loss(pk), self.ct.get_weighted_loss(pk));
 
