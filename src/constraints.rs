@@ -7,7 +7,7 @@
 //! * [`PlacementConstraint::EdgeLine`] items keep one edge on the bottom or top line of the
 //!   strip. Each allowed rotation is tied to one side ([`EdgeLine`]); only x is free.
 //!
-//! Constraints are indexed by item id. A fixed item has a demand of exactly 1, so callers split
+//! Constraints are indexed by item index (`Item::idx`). A fixed item has a demand of exactly 1, so callers split
 //! an item with several fixed copies into one item per fixed copy.
 
 use crate::consts::{EDGE_LINE_EPSILON_MIN, EDGE_LINE_EPSILON_RATIO};
@@ -49,9 +49,9 @@ pub struct EdgeLine {
 impl EdgeLine {
     pub fn new(item: &Item, rotation: f32, side: Side) -> Self {
         let bbox = item
-            .shape_cd
+            .shape_cd()
             .transform_clone(&Transformation::from_rotation(rotation))
-            .bbox;
+            .bbox();
         EdgeLine {
             rotation,
             side,
@@ -94,7 +94,7 @@ impl PlacementConstraint {
     pub fn fixed_from_ext(item: &Item, rotation_deg: f32, translation: (f32, f32)) -> Self {
         let ext = DTransformation::new(rotation_deg.to_radians(), translation);
         PlacementConstraint::Fixed {
-            d_transf: ext_to_int_transformation(&ext, &item.shape_orig.pre_transform),
+            d_transf: ext_to_int_transformation(&ext, &item.shape_orig().pre_transform),
         }
     }
 
@@ -112,7 +112,7 @@ impl PlacementConstraint {
 /// The placement constraints of every item in an instance, shared by all optimizer components.
 #[derive(Clone, Debug)]
 pub struct Constraints {
-    /// Indexed by item id.
+    /// Indexed by item index.
     pub per_item: Vec<PlacementConstraint>,
     /// The strip may never be narrower than this (the extent of the fixed items).
     pub min_width: f32,
@@ -139,34 +139,39 @@ impl Constraints {
             ));
         }
         let mut min_width: f32 = 0.0;
-        for (id, constraint) in per_item.iter().enumerate() {
-            let (item, demand) = &instance.items[id];
+        for (idx, constraint) in per_item.iter().enumerate() {
+            let (item, demand) = &instance.items[idx];
             match constraint {
                 PlacementConstraint::Free => {}
                 PlacementConstraint::Fixed { d_transf } => {
                     if *demand != 1 {
                         return Err(format!(
-                            "fixed item {id} must have a demand of 1, not {demand}"
+                            "fixed item {idx} must have a demand of 1, not {demand}"
                         ));
                     }
                     let to_strip = item
-                        .shape_orig
+                        .shape_orig()
                         .pre_transform
                         .compose()
                         .transform_from_decomposed(d_transf);
-                    let x_max = item.shape_orig.shape.transform_clone(&to_strip).bbox.x_max;
+                    let x_max = item
+                        .shape_orig()
+                        .shape
+                        .transform_clone(&to_strip)
+                        .bbox()
+                        .x_max;
                     if !x_max.is_finite() {
-                        return Err(format!("fixed item {id} has a non-finite placement"));
+                        return Err(format!("fixed item {idx} has a non-finite placement"));
                     }
                     min_width = min_width.max(x_max * (1.0 + MIN_WIDTH_MARGIN));
                 }
                 PlacementConstraint::EdgeLine { lines } => {
                     if lines.is_empty() {
-                        return Err(format!("edge-line item {id} has no lines"));
+                        return Err(format!("edge-line item {idx} has no lines"));
                     }
                     if let Some(line) = lines.iter().find(|l| !rotation_allowed(item, l.rotation)) {
                         return Err(format!(
-                            "edge-line item {id}: rotation {:.4} rad is not an allowed rotation",
+                            "edge-line item {idx}: rotation {:.4} rad is not an allowed rotation",
                             line.rotation
                         ));
                     }
@@ -184,19 +189,19 @@ impl Constraints {
         })
     }
 
-    pub fn get(&self, item_id: usize) -> &PlacementConstraint {
-        &self.per_item[item_id]
+    pub fn get(&self, item_idx: usize) -> &PlacementConstraint {
+        &self.per_item[item_idx]
     }
 
-    pub fn is_fixed(&self, item_id: usize) -> bool {
-        self.fixed[item_id]
+    pub fn is_fixed(&self, item_idx: usize) -> bool {
+        self.fixed[item_idx]
     }
 
-    pub fn is_movable(&self, item_id: usize) -> bool {
-        !self.fixed[item_id]
+    pub fn is_movable(&self, item_idx: usize) -> bool {
+        !self.fixed[item_idx]
     }
 
-    /// Flags (by item id) of fixed items, cheap to share with collision trackers.
+    /// Flags (by item index) of fixed items, cheap to share with collision trackers.
     pub fn fixed_flags(&self) -> Arc<[bool]> {
         self.fixed.clone()
     }
@@ -213,8 +218,8 @@ impl Constraints {
         self.per_item
             .iter()
             .enumerate()
-            .filter_map(|(id, c)| match c {
-                PlacementConstraint::Fixed { d_transf } => Some((id, *d_transf)),
+            .filter_map(|(idx, c)| match c {
+                PlacementConstraint::Fixed { d_transf } => Some((idx, *d_transf)),
                 _ => None,
             })
     }
@@ -231,9 +236,9 @@ pub fn rotation_gap(a: f32, b: f32) -> f32 {
     f32::min(d, 2.0 * PI - d)
 }
 
-/// Whether `rotation` (radians) is one of the item's allowed rotations.
+/// Whether `rotation` (radians) is one of the item's allowed (unreflected) rotations.
 pub fn rotation_allowed(item: &Item, rotation: f32) -> bool {
-    match &item.allowed_rotation {
+    match item.allowed_orientations().rotations() {
         RotationRange::None => rotation_gap(rotation, 0.0) <= ROTATION_TOLERANCE,
         RotationRange::Discrete(v) => v
             .iter()

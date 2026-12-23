@@ -26,7 +26,6 @@ fn lbf_layout(name: &str) -> Vec<(usize, f32, f32, f32)> {
     let importer = Importer::new(
         config.cde_config,
         config.poly_simpl_tolerance,
-        config.min_item_separation,
         config.narrow_concavity_cutoff_ratio,
     );
     let instance = import_instance(&importer, &ext_instance).unwrap();
@@ -35,11 +34,12 @@ fn lbf_layout(name: &str) -> Vec<(usize, f32, f32, f32)> {
         Xoshiro256PlusPlus::seed_from_u64(0),
         LBF_SAMPLE_CONFIG,
     )
-    .construct();
+    .and_then(LBFBuilder::construct)
+    .unwrap();
     let mut layout = vec![(usize::MAX, builder.prob.strip_width(), 0.0, 0.0)];
-    layout.extend(builder.prob.layout.placed_items.values().map(|pi| {
-        let (x, y) = pi.d_transf.translation();
-        (pi.item_id, pi.d_transf.rotation(), x, y)
+    layout.extend(builder.prob.layout().placed_items().values().map(|pi| {
+        let (x, y) = pi.d_transf().translation();
+        (pi.item().idx(), pi.d_transf().rotation(), x, y)
     }));
     layout
 }

@@ -1,11 +1,12 @@
 //! Placement constraints: fixed items stay put, edge-line items stay on their line, and the
 //! optimizer still reaches a feasible solution. Runs are short; debug assertions stay on.
 
-use jagua_rs::entities::Instance;
 use jagua_rs::geometry::DTransformation;
 use jagua_rs::geometry::geo_traits::Transformable;
 use jagua_rs::geometry::primitives::Rect;
-use jagua_rs::io::ext_repr::{ExtItem as BaseItem, ExtSPolygon, ExtShape};
+use jagua_rs::io::ext_repr::{
+    ExtItem as BaseItem, ExtOrientation, ExtRotation, ExtSPolygon, ExtShape,
+};
 use jagua_rs::io::import::Importer;
 use jagua_rs::probs::spp::entities::{SPInstance, SPProblem, SPSolution};
 use jagua_rs::probs::spp::io::ext_repr::{ExtItem, ExtSPInstance};
@@ -26,9 +27,8 @@ use test_case::test_case;
 
 const SECONDS: f32 = 4.0;
 
-fn config(separation: Option<f32>) -> SparrowConfig {
+fn config() -> SparrowConfig {
     let mut config = DEFAULT_SPARROW_CONFIG;
-    config.min_item_separation = separation;
     config.expl_cfg.time_limit = Duration::from_secs_f32(SECONDS * 0.8);
     config.cmpr_cfg.time_limit = Duration::from_secs_f32(SECONDS * 0.2);
     config.expl_cfg.separator_config.n_workers = 2;
@@ -40,7 +40,6 @@ fn import(ext: &ExtSPInstance, config: &SparrowConfig) -> SPInstance {
     let importer = Importer::new(
         config.cde_config,
         config.poly_simpl_tolerance,
-        config.min_item_separation,
         config.narrow_concavity_cutoff_ratio,
     );
     import_instance(&importer, ext).unwrap()
@@ -61,6 +60,7 @@ fn solve(
         &config.cmpr_cfg,
         None,
     )
+    .unwrap()
 }
 
 /// Restores a solution and checks the invariants every constrained solution must meet.
@@ -69,13 +69,13 @@ fn check_solution(
     constraints: &Constraints,
     solution: &SPSolution,
 ) -> SPProblem {
-    let mut prob = SPProblem::new(instance.clone());
+    let mut prob = SPProblem::new(instance.clone()).unwrap();
     prob.restore(solution);
     assert!(
-        prob.item_demand_qtys.iter().all(|&q| q == 0),
+        prob.item_demand_qtys().iter().all(|&q| q == 0),
         "not every item was placed"
     );
-    let tracker = CollisionTracker::new(&prob.layout, constraints.fixed_flags());
+    let tracker = CollisionTracker::new(prob.layout(), constraints.fixed_flags());
     assert_eq!(
         tracker.get_total_loss(),
         0.0,
@@ -85,15 +85,19 @@ fn check_solution(
         prob.strip_width() >= constraints.min_width,
         "strip narrower than its fixed items"
     );
-    for (item_id, d_transf) in constraints.fixed_placements() {
+    for (item_idx, d_transf) in constraints.fixed_placements() {
         let placed = prob
-            .layout
-            .placed_items
+            .layout()
+            .placed_items()
             .values()
-            .filter(|pi| pi.item_id == item_id)
+            .filter(|pi| pi.item().idx() == item_idx)
             .collect::<Vec<_>>();
         assert_eq!(placed.len(), 1);
-        assert_eq!(placed[0].d_transf, d_transf, "fixed item {item_id} moved");
+        assert_eq!(
+            placed[0].d_transf(),
+            d_transf,
+            "fixed item {item_idx} moved"
+        );
     }
     prob
 }
@@ -102,11 +106,11 @@ fn check_solution(
 fn raw_bbox(instance: &SPInstance, item_id: usize, d_transf: &DTransformation) -> Rect {
     let item = instance.item(item_id);
     let to_strip = item
-        .shape_orig
+        .shape_orig()
         .pre_transform
         .compose()
         .transform_from_decomposed(d_transf);
-    item.shape_orig.shape.transform_clone(&to_strip).bbox
+    item.shape_orig().shape.transform_clone(&to_strip).bbox()
 }
 
 /// Splits `item_id` of an external instance: `n_fixed` copies become new demand-1 items.
@@ -126,13 +130,13 @@ fn split(ext: &mut ExtSPInstance, item_id: usize, n_fixed: u64) -> Vec<usize> {
 #[test_case("shirts"; "shirts")]
 #[test_case("swim"; "swim")]
 fn fixed_items_stay_put(name: &str) {
-    let config = config(None);
+    let config = config();
     let (mut ext, _) = io::read_spp_input(Path::new(&format!("data/input/{name}.json"))).unwrap();
     let fixed_ids = split(&mut ext, 0, 2);
     let instance = import(&ext, &config);
 
     // Both copies touch the strip's bottom-left corner and each other: trusted, never a loss.
-    let bbox = instance.item(fixed_ids[0]).shape_orig.shape.bbox;
+    let bbox = instance.item(fixed_ids[0]).shape_orig().bbox();
     let mut per_item = vec![PlacementConstraint::Free; instance.items.len()];
     per_item[fixed_ids[0]] = PlacementConstraint::fixed_from_ext(
         instance.item(fixed_ids[0]),
@@ -153,7 +157,7 @@ fn fixed_items_stay_put(name: &str) {
 
 #[test]
 fn fixed_item_far_right_sets_the_minimum_width() {
-    let config = config(None);
+    let config = config();
     let mut ext = synthetic();
     let fixed = split(&mut ext, 1, 1)[0];
     let instance = import(&ext, &config);
@@ -172,11 +176,20 @@ fn polygon(points: &[(f32, f32)]) -> ExtShape {
     ExtShape::SimplePolygon(ExtSPolygon(points.to_vec()))
 }
 
+fn rotations(angles: &[f32]) -> ExtOrientation {
+    ExtOrientation {
+        rotation: ExtRotation::Discrete {
+            angles: angles.to_vec(),
+        },
+        reflection_axes: vec![],
+    }
+}
+
 fn item(id: u64, shape: ExtShape, demand: u64, orientations: &[f32]) -> ExtItem {
     ExtItem {
         base: BaseItem {
             id,
-            allowed_orientations: Some(orientations.to_vec()),
+            orientation: rotations(orientations),
             shape,
             min_quality: None,
         },
@@ -188,6 +201,7 @@ fn item(id: u64, shape: ExtShape, demand: u64, orientations: &[f32]) -> ExtItem 
 fn synthetic() -> ExtSPInstance {
     ExtSPInstance {
         name: "synthetic".into(),
+        min_item_separation: 0.0,
         strip_height: 60.0,
         items: vec![
             item(
@@ -219,14 +233,15 @@ fn synthetic() -> ExtSPInstance {
     }
 }
 
-#[test_case(&[(0.0, Side::Bottom)], None; "bottom")]
-#[test_case(&[(180.0, Side::Top)], None; "top")]
-#[test_case(&[(0.0, Side::Bottom), (180.0, Side::Top)], None; "either")]
-#[test_case(&[(0.0, Side::Bottom), (180.0, Side::Top)], Some(2.0); "either_with_separation")]
-fn edge_line_items_stay_on_their_line(lines: &[(f32, Side)], separation: Option<f32>) {
-    let config = config(separation);
+#[test_case(&[(0.0, Side::Bottom)], 0.0; "bottom")]
+#[test_case(&[(180.0, Side::Top)], 0.0; "top")]
+#[test_case(&[(0.0, Side::Bottom), (180.0, Side::Top)], 0.0; "either")]
+#[test_case(&[(0.0, Side::Bottom), (180.0, Side::Top)], 2.0; "either_with_separation")]
+fn edge_line_items_stay_on_their_line(lines: &[(f32, Side)], separation: f32) {
+    let config = config();
     let mut ext = synthetic();
-    ext.items[0].base.allowed_orientations = Some(lines.iter().map(|(r, _)| *r).collect());
+    ext.min_item_separation = separation;
+    ext.items[0].base.orientation = rotations(&lines.iter().map(|(r, _)| *r).collect::<Vec<_>>());
     let instance = import(&ext, &config);
     let mut per_item = vec![PlacementConstraint::Free; instance.items.len()];
     per_item[0] = PlacementConstraint::edge_lines(instance.item(0), lines);
@@ -238,44 +253,43 @@ fn edge_line_items_stay_on_their_line(lines: &[(f32, Side)], separation: Option<
     let PlacementConstraint::EdgeLine { lines } = constraints.get(0) else {
         unreachable!()
     };
-    let cont = prob.layout.container.outer_cd.bbox;
-    let gap = separation.unwrap_or(0.0);
+    let cont = prob.layout().container().outer_cd().bbox();
     for pi in prob
-        .layout
-        .placed_items
+        .layout()
+        .placed_items()
         .values()
-        .filter(|pi| pi.item_id == 0)
+        .filter(|pi| pi.item().idx() == 0)
     {
         let line = lines
             .iter()
-            .find(|l| rotation_gap(l.rotation, pi.d_transf.rotation()) < 1e-5)
+            .find(|l| rotation_gap(l.rotation, pi.d_transf().rotation()) < 1e-5)
             .unwrap_or_else(|| {
                 panic!(
                     "edge-line item at rotation {} has no line (lines {:?})",
-                    pi.d_transf.rotation(),
+                    pi.d_transf().rotation(),
                     lines
                 )
             });
         assert!(
-            (pi.d_transf.translation().1 - line.y(cont)).abs() < 1e-4,
+            (pi.d_transf().translation().1 - line.y(cont)).abs() < 1e-4,
             "edge-line item left its line"
         );
         // The base edge of the original triangle lies `separation` (+ epsilon) from the strip edge.
-        let raw = raw_bbox(&instance, 0, &pi.d_transf);
+        let raw = raw_bbox(&instance, 0, &pi.d_transf());
         let distance = match line.side {
             Side::Bottom => raw.y_min,
             Side::Top => ext.strip_height - raw.y_max,
         };
         assert!(
-            (distance - gap).abs() < 0.01,
-            "edge {distance} from the strip edge, expected {gap}"
+            (distance - separation).abs() < 0.01,
+            "edge {distance} from the strip edge, expected {separation}"
         );
     }
 }
 
 #[test]
 fn invalid_constraints_are_rejected() {
-    let config = config(None);
+    let config = config();
     let ext = synthetic();
     let instance = import(&ext, &config);
     let free = vec![PlacementConstraint::Free; instance.items.len()];
@@ -306,7 +320,7 @@ fn invalid_constraints_are_rejected() {
 
 #[test]
 fn no_constraints_is_none() {
-    let config = config(None);
+    let config = config();
     let instance = import(&synthetic(), &config);
     let constraints = Constraints::none(&instance);
     assert!(constraints.is_none());

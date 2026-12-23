@@ -1,5 +1,8 @@
 extern crate core;
 
+mod ctrlc_terminator;
+mod logger;
+
 use clap::Parser as Clap;
 use jagua_rs::io::import::Importer;
 use log::{info, warn, Level};
@@ -7,7 +10,8 @@ use rand::SeedableRng;
 use sparrow::config::*;
 use sparrow::optimizer::optimize;
 use sparrow::util::io;
-use sparrow::util::io::{ExtSPOutput, MainCli};
+use sparrow::util::io::ExtSPOutput;
+use crate::args::MainCli;
 use sparrow::EPOCH;
 use std::fs;
 use std::path::Path;
@@ -16,21 +20,21 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use rand::rngs::Xoshiro256PlusPlus;
 use sparrow::consts::{DEFAULT_COMPRESS_TIME_RATIO, DEFAULT_EXPLORE_TIME_RATIO, DEFAULT_FAIL_DECAY_RATIO_CMPR, DEFAULT_MAX_CONSEQ_FAILS_EXPL, LOG_LEVEL_FILTER_DEBUG, LOG_LEVEL_FILTER_RELEASE};
-use sparrow::util::ctrlc_terminator::CtrlCTerminator;
+use ctrlc_terminator::CtrlCTerminator;
 use sparrow::util::svg_exporter::SvgExporter;
 
 pub const OUTPUT_DIR: &str = "output";
 
 pub const LIVE_DIR: &str = "data/live";
 
-fn main() -> Result<()>{
+pub fn run() -> Result<()>{
     let mut config = DEFAULT_SPARROW_CONFIG;
 
     fs::create_dir_all(OUTPUT_DIR)?;
     let log_file_path = format!("{}/log.txt", OUTPUT_DIR);
     match cfg!(debug_assertions) {
-        true => io::init_logger(LOG_LEVEL_FILTER_DEBUG, Path::new(&log_file_path))?,
-        false => io::init_logger(LOG_LEVEL_FILTER_RELEASE, Path::new(&log_file_path))?,
+        true => logger::init_logger(LOG_LEVEL_FILTER_DEBUG, Path::new(&log_file_path))?,
+        false => logger::init_logger(LOG_LEVEL_FILTER_RELEASE, Path::new(&log_file_path))?,
     }
 
     let args = MainCli::parse();
@@ -55,9 +59,7 @@ fn main() -> Result<()>{
         config.cmpr_cfg.shrink_decay = ShrinkDecayStrategy::FailureBased(DEFAULT_FAIL_DECAY_RATIO_CMPR);
         warn!("[MAIN] early termination enabled!");
     }
-    if let Some(arg_rng_seed) = args.rng_seed {
-        config.rng_seed = Some(arg_rng_seed as usize);
-    }
+    args.apply_config_overrides(&mut config);
 
     info!("[MAIN] configured to explore for {}s and compress for {}s", explore_dur.as_secs(), compress_dur.as_secs());
 
@@ -77,12 +79,12 @@ fn main() -> Result<()>{
 
     let (ext_instance, ext_solution) = io::read_spp_input(Path::new(&input_file_path))?;
 
-    let importer = Importer::new(config.cde_config, config.poly_simpl_tolerance, config.min_item_separation, config.narrow_concavity_cutoff_ratio);
+    let importer = Importer::new(config.cde_config, config.poly_simpl_tolerance, config.narrow_concavity_cutoff_ratio);
     let instance = jagua_rs::probs::spp::io::import_instance(&importer, &ext_instance)?;
 
     let initial_solution = ext_solution.map(|e|
         jagua_rs::probs::spp::io::import_solution(&instance, &e)
-    );
+    ).transpose()?;
 
     info!("[MAIN] loaded instance {} with #{} items", ext_instance.name, instance.total_item_qty());
     
@@ -109,19 +111,19 @@ fn main() -> Result<()>{
     let mut ctrlc_terminator = CtrlCTerminator::new();
 
     let solution = optimize(
-        instance.clone(),
+        instance,
         rng,
         &mut svg_exporter,
         &mut ctrlc_terminator,
         &config.expl_cfg,
         &config.cmpr_cfg,
         initial_solution.as_ref()
-    );
+    )?;
 
     let json_path = format!("{OUTPUT_DIR}/final_{}.json", ext_instance.name);
     let json_output = ExtSPOutput {
         instance: ext_instance,
-        solution: jagua_rs::probs::spp::io::export(&instance, &solution, *EPOCH)
+        solution: jagua_rs::probs::spp::io::export(&solution, *EPOCH)
     };
     io::write_json(&json_output, Path::new(json_path.as_str()), Level::Info)?;
 

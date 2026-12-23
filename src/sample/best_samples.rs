@@ -60,7 +60,7 @@ impl BestSamples {
             debug_assert!(
                 self.samples.iter()
                     .filter(|(_, eval)| *eval != SampleEval::Invalid)
-                    .tuple_combinations().all(|(a, b)| {
+                    .array_combinations().all(|[a, b]| {
                         !dtransfs_are_similar(a.0, b.0, self.unique_thresh, self.unique_thresh)
                     }
                 ),
@@ -93,6 +93,10 @@ pub fn dtransfs_are_similar(
     x_threshold: f32,
     y_threshold: f32,
 ) -> bool {
+    // A reflected and an upright sample are never similar.
+    if dt1.reflected != dt2.reflected {
+        return false;
+    }
     let x_diff = f32::abs(dt1.translation().0 - dt2.translation().0);
     let y_diff = f32::abs(dt1.translation().1 - dt2.translation().1);
 

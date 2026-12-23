@@ -1,23 +1,32 @@
-# sparrow 🪶 
-[![DOI](https://zenodo.org/badge/DOI/10.48550/arXiv.2509.13329.svg)](https://doi.org/10.48550/arXiv.2509.13329)
-[![CI](https://github.com/JeroenGar/sparrow/actions/workflows/rust_ci.yml/badge.svg?branch=main)](https://github.com/JeroenGar/sparrow/actions/workflows/rust_ci.yml) 
-
 <p>
-    <img src="data/sparrow.jpeg" align="right" alt="logo" height=80>
+  <img src="data/sparrow-wordmark.svg" alt="sparrow" width="263" align="middle">&emsp;
+  <a href="https://doi.org/10.48550/arXiv.2509.13329"><img src="https://zenodo.org/badge/DOI/10.48550/arXiv.2509.13329.svg" alt="DOI" align="middle"></a>
+  <a href="https://github.com/JeroenGar/sparrow/actions/workflows/rust_ci.yml"><img src="https://github.com/JeroenGar/sparrow/actions/workflows/rust_ci.yml/badge.svg?branch=main" alt="CI" align="middle"></a>
+  <a href="https://github.com/JeroenGar/sparrow/tree/traffic"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/JeroenGar/sparrow/traffic/clones.json" alt="Unique clones" align="middle"></a>
+  <a href="https://github.com/JeroenGar/sparrow/tree/traffic"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/JeroenGar/sparrow/traffic/views.json" alt="Unique views" align="middle"></a>
+</p>
+
+<br>
 
 > Sparrows are master weavers, crafting nests with intricate patterns. They utilize geometry and symmetry to ensure structural integrity and stability. By incorporating precise angles,  lengths, and weaving patterns, these birds achieve a balance between strength and efficiency.
 [(read more)](https://www.mathnasium.com/math-centers/happyvalley/news/mathematical-marvels-bird-nest-construction-hv#)
 
-</p>
-
-### The state-of-the-art nesting heuristic for 2D irregular strip packing
+## State-of-the-art nesting heuristic for 2D irregular strip packing
 `sparrow` can be used to solve 2D irregular strip packing problems, also commonly referred to as nesting problems.
 This optimization algorithm builds on [`jagua-rs`](https://github.com/JeroenGar/jagua-rs): _a collision detection engine for 2D irregular cutting & packing problems_.
 
 This repository accompanies the paper: ["_An open-source heuristic to reboot 2D nesting research_"](https://doi.org/10.48550/arXiv.2509.13329).
 
 > [!TIP]
-> Visit [**sparroWASM**](https://jeroengar.github.io/sparroWASM/) to see `sparrow` running in your browser!
+> **[Try 2D nesting with sparrow in your browser](https://sparrowstudio.app/)**
+>
+> Import SVG, DXF or instance JSON, configure the nesting job, watch the search live and download the result. It runs locally on your device, with no installation.
+>
+> [<img width="500" alt="image" src="https://github.com/user-attachments/assets/4d84bb67-ff98-4310-82de-5350baa02427" />](https://sparrowstudio.app/)
+
+## sparrow in action
+
+![The sparrow TUI dashboard running alongside the live solution viewer](data/demo.gif)
 
 ## Nested by `sparrow`
 <p align="center">
@@ -39,7 +48,7 @@ This repository accompanies the paper: ["_An open-source heuristic to reboot 2D 
 </p>
 
 ## Requirements
-- [Rust](https://www.rust-lang.org/tools/install) ≥ 1.86
+- [Rust](https://www.rust-lang.org/tools/install) ≥ 1.90
 
 ## Usage
 
@@ -61,6 +70,7 @@ Pressing 'Ctrl + C' immediately moves the algorithm to the next phase, or termin
 -c, --compression <COMPRESSION>  Set the compression phase time limit (in seconds)
 -x, --early-termination          Enable early termination of the optimization process
 -s, --rng-seed <RNG_SEED>        Fixed seed for the random number generator
+--workers <WORKERS>           Number of worker threads used by the separator
 -h, --help                       Print help
 ```
 
@@ -70,22 +80,36 @@ cargo run --release -- \
     -i data/input/swim.json
 ```
 
-## Visualizer
+## Live visualization
 
-This repo contains a simple visualizer to monitor the optimization process live.
-Open [live_viewer.html](data/live/live_viewer.html) in a web browser,
-and build `sparrow` with the `live_svg` feature enabled:
+`sparrow` can show the search in a terminal dashboard alongside a live browser view of the current solution.
+The dashboard reports the current phase, progress, throughput, and logs. It continuously updates the SVG used by
+[live_viewer.html](data/live/live_viewer.html):
+
+```bash
+cargo run --release --features=tui -- \
+    -i data/input/swim.json
+```
+
+For the browser viewer without the dashboard, open
+[live_viewer.html](data/live/live_viewer.html) and enable the `live_svg` feature:
 
 ```bash
 cargo run --release --features=live_svg -- \
     -i data/input/swim.json
 ```
 
-![Demo of the live solution viewer](data/demo.gif)
-
 ## Input
 
 This repository uses the same JSON format as [`jagua-rs`](https://github.com/JeroenGar/jagua-rs) to represent instances.
+
+sparrow 0.3.0 uses jagua-rs 1.0.0 from crates.io. This release changes the input
+format: every item requires `orientation.rotation`:
+`{"mode":"discrete","angles":[0,180]}`, `{"mode":"stepped","step":90}`, or
+`{"mode":"continuous"}`. Item IDs may be non-consecutive and are preserved in output.
+Set `min_item_separation` on the input instance; omission means zero. The CLI and
+solver configuration no longer override it. Legacy orientation fields and item
+holes are rejected. See the [1.0.0 release notes](https://github.com/JeroenGar/jagua-rs/blob/v1.0.0/docs/releases/1.0.0.md).
 These are also available in Oscar Oliveira's [OR-Datasets repository](https://github.com/Oscar-Oliveira/OR-Datasets/tree/master/Cutting-and-Packing/2D-Irregular).
 
 See [`jagua-rs` README](https://github.com/JeroenGar/jagua-rs?tab=readme-ov-file#input) for details on the input format.
@@ -153,8 +177,8 @@ The accompanying [README](data/experiments/README.md) details how to perform an 
 
 ## Related Projects
 
+- [`sparrow/studio`](https://github.com/JeroenGar/sparrow-studio): an interactive browser interface for `sparrow`
 - [`spyrrow`](https://github.com/PaulDL-RS/spyrrow): a Python wrapper of `sparrow`
-- [`sparroWASM`](https://github.com/JeroenGar/sparroWASM): solve 2D nesting problems in the browser with WebAssembly
 - [`sparrow-3d`](https://github.com/JonasTollenaere/sparrow-3d): a 3D adaptation of `sparrow`
 
 ## Development
@@ -170,9 +194,14 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## Acknowledgements
 
-This project began development at the CODeS research group of [NUMA - KU Leuven](https://numa.cs.kuleuven.be/) and was funded by [Research Foundation - Flanders (FWO)](https://www.fwo.be/en/) (grant number: 1S71222N).
 <p>
-<img src="https://upload.wikimedia.org/wikipedia/commons/4/49/KU_Leuven_logo.svg" height="50px" alt="KU Leuven logo">
+<img src="https://upload.wikimedia.org/wikipedia/commons/4/49/KU_Leuven_logo.svg" height="30px" alt="KU Leuven logo">
 &nbsp;
-<img src="https://upload.wikimedia.org/wikipedia/commons/9/97/Fonds_Wetenschappelijk_Onderzoek_logo_2024.svg" height="50px" alt="FWO logo">
+<img src="https://upload.wikimedia.org/wikipedia/commons/9/97/Fonds_Wetenschappelijk_Onderzoek_logo_2024.svg" height="30px" alt="FWO logo">
 </p>
+
+
+This project began development at the CODeS research group of [NUMA - KU Leuven](https://numa.cs.kuleuven.be/) and was funded by [Research Foundation - Flanders (FWO)](https://www.fwo.be/en/) (grant number: 1S71222N) until October 2025.
+
+Since then, I have continued the development and maintenance of the project independently.
+If you find `sparrow` useful and would like to support its continued development and maintenance, you can do so through [GitHub Sponsors](https://github.com/sponsors/JeroenGar) or [Buy Me a Coffee](https://buymeacoffee.com/jeroengards).

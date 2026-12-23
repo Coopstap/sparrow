@@ -16,12 +16,13 @@ const ROT_N_SAMPLES: usize = 16; // number of rotations to sample for continuous
 /// A sampler that creates uniform samples for an item within a bounding box
 #[derive(Clone, Debug)]
 pub struct UniformBBoxSampler {
-    /// The list of possible rotations and their corresponding x and y ranges
-    rot_entries: Vec<RotEntry>,
+    /// The allowed poses and their corresponding x and y ranges
+    pose_entries: Vec<PoseEntry>,
 }
 
 #[derive(Clone, Debug)]
-struct RotEntry {
+struct PoseEntry {
+    pub reflected: bool,
     pub r: f32,
     pub x_range: Range<f32>,
     pub y: YSample,
@@ -40,96 +41,116 @@ impl UniformBBoxSampler {
         if let PlacementConstraint::EdgeLine { lines } = constraint {
             return Self::new_edge_line(sample_bbox, item, container_bbox, lines);
         }
-        let rotations = match &item.allowed_rotation {
-            RotationRange::None => &vec![0.0],
-            RotationRange::Discrete(r) => r,
-            RotationRange::Continuous => {
-                // for continuous rotation, we sample a set of rotations spaced evenly
-                let step = (2.0 * PI) / ROT_N_SAMPLES as f32;
-                &(0..ROT_N_SAMPLES)
-                    .map(|i| i as f32 * step)
-                    .collect_vec()
-            }
-        };
-
-        let mut shape_buffer = item.shape_cd.as_ref().clone();
+        let mut shape_buffer = item.shape_cd().as_ref().clone();
 
         let sample_x_range = sample_bbox.x_min..sample_bbox.x_max;
         let sample_y_range = sample_bbox.y_min..sample_bbox.y_max;
 
-        // for each possible rotation, calculate the sample ranges (x and y)
+        // for each allowed pose, calculate the sample ranges (x and y)
         // where the item resides fully inside the container and is within the sample bounding box
-        let rot_entries = rotations.iter()
-            .filter_map(|&r| {
-                let r_shape_bbox = shape_buffer.transform_from(item.shape_cd.as_ref(), &Transformation::from_rotation(r)).bbox;
+        let pose_entries = allowed_poses(item)
+            .filter_map(|(reflected, r)| {
+                let pose = DTransformation::new(r, (0.0, 0.0)).with_reflection(reflected);
+                let shape_bbox = shape_buffer.transform_from(item.shape_cd().as_ref(), &pose.compose()).bbox();
 
-                //narrow the container range to account for the rotated shape
-                let cont_x_range = (container_bbox.x_min - r_shape_bbox.x_min)..(container_bbox.x_max - r_shape_bbox.x_max);
-                let cont_y_range = (container_bbox.y_min - r_shape_bbox.y_min)..(container_bbox.y_max - r_shape_bbox.y_max);
+                //narrow the container range to account for the transformed shape
+                let cont_x_range = (container_bbox.x_min - shape_bbox.x_min)..(container_bbox.x_max - shape_bbox.x_max);
+                let cont_y_range = (container_bbox.y_min - shape_bbox.y_min)..(container_bbox.y_max - shape_bbox.y_max);
 
                 //intersect with the sample bbox
-                let x_range = intersect_range(&cont_x_range, &sample_x_range);
-                let y_range = intersect_range(&cont_y_range, &sample_y_range);
+                let x_range = intersect_range(&cont_x_range, &sample_x_range)?;
+                let y_range = intersect_range(&cont_y_range, &sample_y_range)?;
 
-                //make sure the ranges are not empty
-                if x_range.is_empty() || y_range.is_empty() {
-                    None
-                } else {
-                    Some(RotEntry { r, x_range, y: YSample::Range(y_range) })
-                }
+                Some(PoseEntry { reflected, r, x_range, y: YSample::Range(y_range) })
             }).collect_vec();
 
-        match rot_entries.is_empty() {
+        match pose_entries.is_empty() {
             true => None,
-            false => Some(Self { rot_entries }),
+            false => Some(Self { pose_entries }),
         }
     }
 
     /// One entry per line: x is sampled, y is the line's (if it lies within the sample bbox).
+    /// Edge lines are unreflected poses, so an edge-line item is never mirrored.
     fn new_edge_line(sample_bbox: Rect, item: &Item, container_bbox: Rect, lines: &[EdgeLine]) -> Option<Self> {
-        let mut shape_buffer = item.shape_cd.as_ref().clone();
+        let mut shape_buffer = item.shape_cd().as_ref().clone();
         let sample_x_range = sample_bbox.x_min..sample_bbox.x_max;
-        let rot_entries = lines.iter()
+        let pose_entries = lines.iter()
             .filter_map(|line| {
-                let r_shape_bbox = shape_buffer.transform_from(item.shape_cd.as_ref(), &Transformation::from_rotation(line.rotation)).bbox;
-                let cont_x_range = (container_bbox.x_min - r_shape_bbox.x_min)..(container_bbox.x_max - r_shape_bbox.x_max);
-                let x_range = intersect_range(&cont_x_range, &sample_x_range);
+                let shape_bbox = shape_buffer.transform_from(item.shape_cd().as_ref(), &Transformation::from_rotation(line.rotation)).bbox();
+                let cont_x_range = (container_bbox.x_min - shape_bbox.x_min)..(container_bbox.x_max - shape_bbox.x_max);
+                let x_range = intersect_range(&cont_x_range, &sample_x_range)?;
                 let y = line.y(container_bbox);
-                let fits = r_shape_bbox.height() < container_bbox.height();
+                let fits = shape_bbox.height() < container_bbox.height();
                 let in_sample = sample_bbox.y_min <= y && y <= sample_bbox.y_max;
-                (!x_range.is_empty() && fits && in_sample).then_some(RotEntry { r: line.rotation, x_range, y: YSample::Fixed(y) })
+                (fits && in_sample).then_some(PoseEntry { reflected: false, r: line.rotation, x_range, y: YSample::Fixed(y) })
             }).collect_vec();
 
-        match rot_entries.is_empty() {
+        match pose_entries.is_empty() {
             true => None,
-            false => Some(Self { rot_entries }),
+            false => Some(Self { pose_entries }),
         }
     }
 
     pub fn sample(&self, rng: &mut impl Rng) -> DTransformation {
-        // randomly select a rotation
-        let r_entry = self.rot_entries.choose(rng).unwrap();
+        // randomly select a pose
+        let entry = self.pose_entries.choose(rng).unwrap();
 
         // sample a random x and y value within the valid range
-        let r = r_entry.r;
-        let x_sample = rng.random_range(r_entry.x_range.clone());
-        let y_sample = match &r_entry.y {
-            YSample::Range(range) => rng.random_range(range.clone()),
+        let x_sample = sample_axis(&entry.x_range, rng);
+        let y_sample = match &entry.y {
+            YSample::Range(range) => sample_axis(range, rng),
             YSample::Fixed(y) => *y,
         };
 
-        DTransformation::new(r, (x_sample, y_sample))
+        DTransformation::new(entry.r, (x_sample, y_sample)).with_reflection(entry.reflected)
     }
 }
 
-fn intersect_range(a: &Range<f32>, b: &Range<f32>) -> Range<f32> {
-    let min = f32::max(a.start, b.start);
-    let max = f32::min(a.end, b.end);
-    min..max
+/// The allowed `(reflected, rotation)` poses of an item, unreflected ones first.
+/// Continuous rotation is represented by `ROT_N_SAMPLES` evenly spaced rotations.
+pub fn allowed_poses(item: &Item) -> impl Iterator<Item = (bool, f32)> + '_ {
+    let orientations = item.allowed_orientations();
+    [(false, Some(orientations.rotations())), (true, orientations.rotations_after_reflection())]
+        .into_iter()
+        .filter_map(|(reflected, range)| Some((reflected, range?)))
+        .flat_map(|(reflected, range)| {
+            let rotations = match range {
+                RotationRange::None => vec![0.0],
+                RotationRange::Discrete(r) => r.clone(),
+                RotationRange::Continuous => {
+                    let step = (2.0 * PI) / ROT_N_SAMPLES as f32;
+                    (0..ROT_N_SAMPLES).map(|i| i as f32 * step).collect_vec()
+                }
+            };
+            rotations.into_iter().map(move |r| (reflected, r))
+        })
+}
+
+// Equal endpoints describe one candidate coordinate. Collision checks still decide
+// whether that candidate is a valid placement.
+fn sample_axis(range: &Range<f32>, rng: &mut impl Rng) -> f32 {
+    if range.start == range.end {
+        range.start
+    } else {
+        rng.random_range(range.clone())
+    }
+}
+
+fn intersect_range(a: &Range<f32>, b: &Range<f32>) -> Option<Range<f32>> {
+    if [a, b].iter().any(|r| !r.start.is_finite() || !r.end.is_finite() || r.start > r.end) {
+        return None;
+    }
+    let start = a.start.max(b.start);
+    let end = a.end.min(b.end);
+    (start <= end).then_some(start..end)
 }
 
 /// Converts a sample transformation to the closest feasible transformation: the rotation is mapped
 /// to the closest allowed one, and edge-line items are moved onto the line of that rotation.
+///
+/// The reflection bit is kept when the item allows reflection, and the rotation is then mapped onto
+/// the rotations allowed after reflection. It is dropped when the item does not allow reflection.
 pub fn convert_sample_to_closest_feasible(dt: DTransformation, item: &Item, constraint: &PlacementConstraint, container_bbox: Rect) -> DTransformation {
     if let PlacementConstraint::EdgeLine { lines } = constraint {
         let line = lines.iter()
@@ -137,7 +158,12 @@ pub fn convert_sample_to_closest_feasible(dt: DTransformation, item: &Item, cons
             .expect("edge-line items have at least one line");
         return DTransformation::new(line.rotation, (dt.translation().0, line.y(container_bbox)));
     }
-    let feasible_rotation = match &item.allowed_rotation {
+    let orientations = item.allowed_orientations();
+    let (reflected, rotations) = match (dt.reflected, orientations.rotations_after_reflection()) {
+        (true, Some(after)) => (true, after),
+        _ => (false, orientations.rotations()),
+    };
+    let feasible_rotation = match rotations {
         RotationRange::None => 0.0,
         RotationRange::Discrete(v) => {
             // find the closest rotation in the discrete set
@@ -152,5 +178,5 @@ pub fn convert_sample_to_closest_feasible(dt: DTransformation, item: &Item, cons
             dt.rotation()
         }
     };
-    DTransformation::new(feasible_rotation, dt.translation())
+    DTransformation::new(feasible_rotation, dt.translation()).with_reflection(reflected)
 }

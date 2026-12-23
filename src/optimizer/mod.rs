@@ -5,9 +5,13 @@ use crate::optimizer::compress::compression_phase;
 use crate::optimizer::explore::exploration_phase;
 use crate::optimizer::lbf::LBFBuilder;
 use crate::optimizer::separator::Separator;
-use crate::util::listener::{ReportType, SolutionListener};
+use crate::sample::uniform_sampler::allowed_poses;
+use crate::util::listener::{OptimizationPhase, ReportType, SolutionListener};
 use crate::util::terminator::Terminator;
-use jagua_rs::probs::spp::entities::{SPInstance, SPSolution};
+use jagua_rs::geometry::geo_enums::RotationRange;
+use jagua_rs::geometry::geo_traits::TransformableFrom;
+use jagua_rs::geometry::DTransformation;
+use jagua_rs::probs::spp::entities::{SPInstance, SPProblem, SPSolution};
 use log::info;
 use rand::{Rng, SeedableRng};
 use std::sync::Arc;
@@ -20,7 +24,10 @@ mod worker;
 pub mod explore;
 pub mod compress;
 
-///Algorithm 11 from https://doi.org/10.48550/arXiv.2509.13329
+/// Algorithm 11 from https://doi.org/10.48550/arXiv.2509.13329
+///
+/// Returns a construction error if no initial solution is supplied and the
+/// initial-placement heuristic cannot build one within its strip growth limit.
 pub fn optimize(
     instance: SPInstance,
     rng: Xoshiro256PlusPlus,
@@ -29,7 +36,7 @@ pub fn optimize(
     expl_config: &ExplorationConfig,
     cmpr_config: &CompressionConfig,
     initial_solution: Option<&SPSolution>
-) -> SPSolution {
+) -> anyhow::Result<SPSolution> {
     let constraints = Arc::new(Constraints::none(&instance));
     optimize_constrained(instance, constraints, rng, sol_listener, terminator, expl_config, cmpr_config, initial_solution)
 }
@@ -46,41 +53,41 @@ pub fn optimize_constrained(
     expl_config: &ExplorationConfig,
     cmpr_config: &CompressionConfig,
     initial_solution: Option<&SPSolution>
-) -> SPSolution {
-    assert!(initial_solution.is_none() || constraints.is_none(), "a warm start is not supported with placement constraints");
+) -> anyhow::Result<SPSolution> {
+    anyhow::ensure!(initial_solution.is_none() || constraints.is_none(), "a warm start is not supported with placement constraints");
     let mut next_rng = || Xoshiro256PlusPlus::seed_from_u64(rng.next_u64());
     
     // First build an initial solution if none is provided
     let start_prob = match initial_solution {
         None => {
-            let builder = LBFBuilder::new_constrained(instance.clone(), constraints.clone(), next_rng(), LBF_SAMPLE_CONFIG).construct();
+            let builder = LBFBuilder::new_constrained(instance, constraints.clone(), next_rng(), LBF_SAMPLE_CONFIG)?.construct()?;
             builder.prob
         }
         Some(init_sol) => {
             info!("[OPT] warm starting from provided initial solution");
-            let mut prob = jagua_rs::probs::spp::entities::SPProblem::new(instance.clone());
+            let mut prob = jagua_rs::probs::spp::entities::SPProblem::new(instance)?;
             prob.restore(init_sol);
             prob
         }
     };
 
     // Begin by executing the exploration phase
+    sol_listener.report_phase(OptimizationPhase::Exploration);
     terminator.new_timeout(expl_config.time_limit);
-    let mut expl_separator = Separator::new_constrained(instance.clone(), start_prob, constraints.clone(), next_rng(), expl_config.separator_config);
+    let mut expl_separator = Separator::new_constrained(start_prob, constraints.clone(), next_rng(), expl_config.separator_config);
     let solutions = exploration_phase(
-        &instance,
         &mut expl_separator,
         sol_listener,
         terminator,
         expl_config,
     );
-    let final_explore_sol = solutions.last().unwrap().clone();
+    let final_explore_sol = solutions.into_iter().last().unwrap();
 
     // Start the compression phase from the final solution from the exploration phase
+    sol_listener.report_phase(OptimizationPhase::Compression);
     terminator.new_timeout(cmpr_config.time_limit);
-    let mut cmpr_separator = Separator::new_constrained(expl_separator.instance, expl_separator.prob, constraints, next_rng(), cmpr_config.separator_config);
+    let mut cmpr_separator = Separator::new_constrained(expl_separator.prob, constraints, next_rng(), cmpr_config.separator_config);
     let cmpr_sol = compression_phase(
-        &instance,
         &mut cmpr_separator,
         &final_explore_sol,
         sol_listener,
@@ -88,8 +95,50 @@ pub fn optimize_constrained(
         cmpr_config,
     );
 
-    sol_listener.report(ReportType::Final, &cmpr_sol, &instance);
+    sol_listener.report(ReportType::Final, &cmpr_sol);
 
     // Return the final compressed solution
-    cmpr_sol
+    Ok(cmpr_sol)
+}
+
+/// Conservative lower bound on strip width, including the container's inset.
+/// Leave relative slack for f32 rotation and bounding-box rounding near exact fits.
+///
+/// Fixed items may touch each other and the strip, so they count without their separation
+/// buffer, and their own width is covered by [`Constraints::min_width`].
+fn strip_width_lower_bound(prob: &SPProblem, constraints: &Constraints) -> f32 {
+    const REL_TOL: f32 = 1e-6;
+    let container = prob.layout().container().outer_cd().bbox();
+    let width_inset = prob.strip_width() - container.width();
+    let area: f64 = prob.instance().items.iter()
+        .map(|(item, qty)| {
+            let area = if constraints.is_fixed(item.idx()) { item.area() } else { item.shape_cd().area() };
+            f64::from(area) * *qty as f64
+        })
+        .sum();
+    let mut width_lower_bound = (area / f64::from(container.height())) as f32 * (1.0 - REL_TOL);
+
+    for (item, _) in &prob.instance().items {
+        if constraints.is_fixed(item.idx()) {
+            continue;
+        }
+        // ponytail: continuous rotations use only the area bound; add exact rotational bounds if this is too weak.
+        // Reflected rotations are continuous exactly when unreflected ones are.
+        if item.allowed_orientations().rotations() == &RotationRange::Continuous {
+            continue;
+        }
+        let tolerance = item.shape_cd().diameter() * REL_TOL;
+        let mut shape = item.shape_cd().as_ref().clone();
+        // Reflected poses count too: one can be narrower than every unreflected pose.
+        let item_width = allowed_poses(item)
+            .filter_map(|(reflected, rotation)| {
+                let pose = DTransformation::new(rotation, (0.0, 0.0)).with_reflection(reflected);
+                let bbox = shape.transform_from(item.shape_cd().as_ref(), &pose.compose()).bbox();
+                (bbox.height() <= container.height() + tolerance)
+                    .then_some((bbox.width() - tolerance).max(0.0))
+            })
+            .fold(f32::INFINITY, f32::min);
+        width_lower_bound = width_lower_bound.max(item_width);
+    }
+    width_lower_bound + width_inset
 }
